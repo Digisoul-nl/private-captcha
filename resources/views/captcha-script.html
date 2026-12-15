@@ -1,32 +1,69 @@
 <script defer src="https://cdn.privatecaptcha.com/widget/js/privatecaptcha.js"></script>
 <script>
+    // Holds a form's submission until its captcha has a solution to post.
+    //
     // Two widget modes are supported, distinguished by the rendered
     // data-start-mode attribute:
     //
     // - "auto" (display="hidden" and "popup"): the puzzle solves itself in the
-    //   background and writes its solution into the form asynchronously.
-    //   Submitting before that finishes would POST an empty
-    //   `private_captcha_solution`, so we block the submit, kick off
-    //   execute(), and poll for the solution (with a safety timeout) before
-    //   letting the form go.
+    //   background, but only writes its solution into the form after execute().
+    //   Submitting calls that and waits for the solution.
     // - "click" (display="widget", the default): the visitor must tick the
-    //   checkbox themselves before solving starts. Nothing to execute() here.
-    //   Ticking the box fires `privatecaptcha:checked` immediately, but the
-    //   proof-of-work still runs for a second or so afterwards — so a submit
-    //   that arrives in between waits for the solution just like auto mode,
-    //   and only a submit from a visitor who never ticked gets the hint.
-    document.addEventListener("DOMContentLoaded", () => {
+    //   checkbox themselves before solving starts. Ticking fires
+    //   `privatecaptcha:checked` immediately, but the proof-of-work still runs
+    //   for a second or so afterwards — so a submit that arrives in between
+    //   waits for the solution just like auto mode, and only a submit from a
+    //   visitor who never ticked gets the hint.
+    //
+    // Everything listens on the document in the capture phase. That puts the
+    // guard ahead of a form's own submit handlers (Alpine, fetch), which must
+    // not run while the submission is held, and covers forms that are added to
+    // the page later.
+    (() => {
         const SOLUTION_FIELD = "private_captcha_solution";
+        const SCROLL_KEY = "restoreScroll";
         // An automatic widget starts solving on page load or first focus, so by
         // the time the visitor submits it has had a long head start and 8s is
         // plenty. A click widget only starts when the box is ticked, which may
         // be moments before the submit — the whole proof-of-work then has to
         // fit inside this budget, and on a low-end phone that takes a while.
-        // Time out too early and we POST an empty solution, which the server
-        // rejects as "Invalid Captcha." for a visitor who did nothing wrong.
         const AUTO_MAX_WAIT_MS = 8000;
         const CLICK_MAX_WAIT_MS = 30000;
         const POLL_INTERVAL_MS = 150;
+        // How long a repeated submit counts as a double click. Kept short: the
+        // navigation may also have been cancelled, by the visitor or by the page.
+        const DOUBLE_CLICK_MS = 3000;
+
+        const states = new WeakMap();
+
+        const stateOf = (form) => {
+            if (!states.has(form)) {
+                states.set(form, {
+                    userStarted: false, // the visitor ticked the box
+                    failed: false, // the widget gave up
+                    timer: null, // set while a submission is held
+                    submitter: null, // the button the held submission came from
+                    sent: "", // the solution that was last let through...
+                    sentAt: 0, // ...when that was...
+                    sentBy: null, // ...and the submit event it went with
+                });
+            }
+            return states.get(form);
+        };
+
+        const widgetOf = (form) => form.querySelector(".private-captcha");
+
+        const isClickToSolve = (form) => widgetOf(form).dataset.startMode === "click";
+
+        // The widget stores its instance on its element through
+        // data-store-variable. `autoWidget` is only ever the first widget on the
+        // page; it is a fallback for published copies of the captcha view that
+        // predate that attribute.
+        const instanceOf = (form) => {
+            const element = widgetOf(form);
+            const first = window.privateCaptcha?.autoWidget;
+            return element.privateCaptchaWidget ?? (first?.element() === element ? first : null);
+        };
 
         const solutionValue = (form) => {
             const fields = form.querySelectorAll(`[name="${SOLUTION_FIELD}"]`);
@@ -38,135 +75,255 @@
             return "";
         };
 
-        document.querySelectorAll("form").forEach((form) => {
-            const widget = form.querySelector(".private-captcha");
-            if (!widget) return;
+        // A widget that has given up may leave a short error sentinel in its
+        // solution field. A non-empty field is therefore not proof that the
+        // puzzle was solved, so also ask for the widget not having failed.
+        const solved = (form) => !stateOf(form).failed && solutionValue(form) !== "";
 
-            const hint = form.querySelector("[data-captcha-hint]");
-            const errorMessage = form.querySelector("[data-captcha-error]");
-            const clickToSolve = widget.dataset.startMode === "click";
+        // When a script last sent a request to each URL. An observer, because the
+        // browser's own list of requests stops growing once it is full.
+        const requests = new Map();
+        const recordRequests = (entries) =>
+            entries
+                .filter((entry) => ["fetch", "xmlhttprequest"].includes(entry.initiatorType))
+                .forEach((entry) => requests.set(entry.name, entry.startTime));
+        const observer = window.PerformanceObserver
+            ? new PerformanceObserver((list) => recordRequests(list.getEntries()))
+            : null;
+        observer?.observe({ type: "resource" });
+
+        // Whether the browser itself posted the form. Read this only when needed:
+        // until its last handler has run, a submit event can still be cancelled.
+        // An event dispatched by a script never posts anything.
+        const posted = (event) => event.isTrusted && !event.defaultPrevented;
+
+        // A solution is only valid once. It is spent when the browser posted it,
+        // or when a script sent a request to the form's action since the submit.
+        const spent = (form) => {
+            const state = stateOf(form);
+            if (!state.sent || solutionValue(form) !== state.sent) return false;
+            if (posted(state.sentBy)) return true;
+
+            recordRequests(observer?.takeRecords() ?? []);
+            const action = new URL(form.getAttribute("action") || "", location.href).href.split("#")[0];
+            return requests.get(action) >= state.sentAt;
+        };
+
+        // Whether this page is about to be replaced by the response.
+        const navigating = (form) => {
+            const { sentAt, sentBy } = stateOf(form);
+            const target = sentBy.submitter?.getAttribute("formtarget") ?? form.getAttribute("target");
+            return posted(sentBy)
+                && ["", "_self", "_parent", "_top"].includes((target ?? "").toLowerCase())
+                && performance.now() - sentAt < DOUBLE_CLICK_MS;
+        };
+
+        const showMessage = (form, name) => {
+            ["hint", "error"].forEach((key) => {
+                const element = form.querySelector(`[data-captcha-${key}]`);
+                if (element) element.hidden = key !== name;
+            });
+            if (name) widgetOf(form).scrollIntoView({ block: "center", behavior: "smooth" });
+        };
+
+        // Storage can be unavailable (blocked by the browser). Restoring the
+        // scroll position is a nicety that must never stop a submission.
+        const storage = (callback) => {
+            try {
+                return callback(window.sessionStorage);
+            } catch (e) {
+                return null;
+            }
+        };
+
+        const currentPage = () => location.pathname + location.search;
+
+        const rememberScroll = () =>
+            storage((s) => s.setItem(SCROLL_KEY, JSON.stringify({ page: currentPage(), y: window.scrollY })));
+
+        const restoreScroll = () => {
+            const saved = storage((s) => {
+                const value = JSON.parse(s.getItem(SCROLL_KEY));
+                s.removeItem(SCROLL_KEY);
+                return value;
+            });
+            // Only on the page that was submitted, not on a thank-you page.
+            if (saved?.page === currentPage()) window.scrollTo(0, saved.y);
+        };
+
+        const execute = (form) => {
+            try {
+                instanceOf(form)?.execute();
+            } catch (e) {
+                /* widget not ready; the wait below will time out */
+            }
+        };
+
+        const stopWaiting = (form) => {
+            const state = stateOf(form);
+            clearInterval(state.timer);
+            state.timer = null;
+        };
+
+        const submitAgain = (form) => {
+            const { submitter } = stateOf(form);
+            if (typeof form.requestSubmit !== "function") {
+                form.submit();
+            } else if (submitter?.isConnected && submitter.form === form) {
+                // Keeps the button's own name, value and formaction.
+                form.requestSubmit(submitter);
+            } else {
+                form.requestSubmit();
+            }
+        };
+
+        const submitWhenSolved = (form) => {
+            const state = stateOf(form);
+            const clickToSolve = isClickToSolve(form);
             const maxWaitMs = clickToSolve ? CLICK_MAX_WAIT_MS : AUTO_MAX_WAIT_MS;
-            let releasing = false;
-            let waiting = false;
-            let userStarted = false;
-            let failed = false;
+            const startedAt = Date.now();
 
-            const hideMessages = () => {
-                if (hint) hint.hidden = true;
-                if (errorMessage) errorMessage.hidden = true;
-            };
+            state.timer = setInterval(() => {
+                if (solved(form)) {
+                    stopWaiting(form);
+                    submitAgain(form);
+                } else if (state.failed || Date.now() - startedAt > maxWaitMs) {
+                    // Without a solution the server is bound to reject the form,
+                    // so keep the visitor here, where they can try again.
+                    stopWaiting(form);
+                    showMessage(form, "error");
+                } else if (!clickToSolve) {
+                    // The widget may only just have loaded, or have dropped the
+                    // earlier call because its puzzle expired. It ignores
+                    // duplicates.
+                    execute(form);
+                }
+            }, POLL_INTERVAL_MS);
+        };
 
-            const showUnavailable = () => {
-                hideMessages();
-                if (errorMessage) errorMessage.hidden = false;
-                widget.scrollIntoView({ block: "center", behavior: "smooth" });
-            };
+        // Let the submission through, and find out what becomes of it.
+        const release = (form, event) => {
+            const state = stateOf(form);
+            state.sent = solutionValue(form);
+            state.sentAt = performance.now();
+            state.sentBy = event;
+            showMessage(form, null);
+            rememberScroll();
 
-            // A widget that has given up does not leave its solution field
-            // empty — it writes a short error sentinel into it. A non-empty
-            // field is therefore not proof that the puzzle was solved, so every
-            // check below asks for a solution *and* for the widget not having
-            // failed. Trusting the field alone posts the sentinel and earns a
-            // flat "Invalid Captcha." from the server.
-            const solved = () => !failed && solutionValue(form);
-
-            // `checked` fires the moment the visitor ticks the box, `start` once
-            // the proof-of-work actually begins — both well before the solution
-            // exists. We listen for either: `checked` is dispatched by the
-            // widget's internals and is not part of the documented API, so
-            // `start` is the fallback if a future widget release drops it.
-            ["privatecaptcha:checked", "privatecaptcha:start"].forEach((name) => {
-                widget.addEventListener(name, () => {
-                    userStarted = true;
-                    // A fresh attempt: whatever failed before no longer applies.
-                    failed = false;
-                    hideMessages();
-                });
+            // By now every other submit handler has run. If one of them took
+            // over, this page stays where it is.
+            setTimeout(() => {
+                if (state.sentBy === event && !posted(event)) storage((s) => s.removeItem(SCROLL_KEY));
             });
+        };
 
-            // The widget gave up (network, worker error, misconfigured
-            // property). No solution is coming, so stop holding the form for the
-            // rest of the budget — but do not release it either, because the
-            // only thing left to post is the sentinel.
-            widget.addEventListener("privatecaptcha:error", () => {
-                failed = true;
-            });
+        document.addEventListener("submit", (event) => {
+            const form = event.target;
+            if (!widgetOf(form)) return;
 
-            // Hold the POST until the solution field is populated (with a safety
-            // timeout), then let the native submission through.
-            const releaseWhenSolved = () => {
-                if (waiting) return;
-                waiting = true;
+            const state = stateOf(form);
+            const isSpent = spent(form);
 
-                const startedAt = Date.now();
-                const timer = setInterval(() => {
-                    // Failed while we were holding the form: say so and let the
-                    // visitor retry here, instead of spending a round-trip to
-                    // have the server reject the sentinel.
-                    if (failed) {
-                        clearInterval(timer);
-                        waiting = false;
-                        showUnavailable();
-                        return;
-                    }
+            if (solved(form) && !isSpent) {
+                release(form, event);
+                return;
+            }
 
-                    if (solved() || Date.now() - startedAt > maxWaitMs) {
-                        clearInterval(timer);
-                        releasing = true;
-                        sessionStorage.setItem("restoreScroll", window.scrollY);
-                        if (typeof form.requestSubmit === "function") {
-                            form.requestSubmit();
-                        } else {
-                            form.submit();
-                        }
-                    }
-                }, POLL_INTERVAL_MS);
-            };
+            event.preventDefault();
+            event.stopImmediatePropagation();
 
-            form.addEventListener("submit", (event) => {
-                if (releasing || solved()) {
-                    hideMessages();
-                    sessionStorage.setItem("restoreScroll", window.scrollY);
+            // A double click: the first submission is already on its way, and a
+            // second one would be rejected for reusing its solution.
+            if (isSpent && navigating(form)) return;
+
+            state.submitter = event.submitter;
+            if (state.timer) return;
+
+            // Start over with a new puzzle; this also unticks a click widget.
+            if (isSpent) {
+                instanceOf(form)?.reset();
+
+                // Not possible: an old copy of the captcha view, in which the
+                // widget's instance is out of reach.
+                if (solutionValue(form) === state.sent) {
+                    showMessage(form, "error");
+                    return;
+                }
+            }
+
+            if (isClickToSolve(form)) {
+                if (state.failed || !window.privateCaptcha) {
+                    // Nothing is coming from a widget that failed or never
+                    // loaded. Ticking the box again restarts a failed one.
+                    showMessage(form, "error");
                     return;
                 }
 
-                event.preventDefault();
-
-                // Nothing is coming from a widget that has already failed, in
-                // either mode.
-                if (failed) {
-                    showUnavailable();
+                if (!state.userStarted) {
+                    showMessage(form, "hint");
                     return;
                 }
+            } else {
+                // There is no box to tick here, so submitting is also how a
+                // visitor retries a failed widget: execute() restarts it.
+                state.failed = false;
+                execute(form);
+            }
 
-                if (clickToSolve) {
-                    // Never ticked: no solution is coming, so ask the visitor.
-                    if (!userStarted) {
-                        hideMessages();
-                        if (hint) hint.hidden = false;
-                        widget.scrollIntoView({ block: "center", behavior: "smooth" });
-                        return;
-                    }
+            showMessage(form, null);
+            submitWhenSolved(form);
+        }, true);
 
-                    // Ticked, still solving: wait it out instead of nagging.
-                    releaseWhenSolved();
-                    return;
-                }
+        // The widget's events do not bubble, but they do pass the capture phase.
+        const onWidget = (name, callback) =>
+            document.addEventListener(`privatecaptcha:${name}`, (event) => {
+                const form = event.target.closest?.("form");
+                if (form && widgetOf(form)) callback(form, stateOf(form));
+            }, true);
 
-                try {
-                    window.privateCaptcha?.autoWidget?.execute();
-                } catch (e) {
-                    /* widget not ready; the poll below will time out and submit */
-                }
+        // `checked` fires the moment the visitor ticks the box, `start` once the
+        // proof-of-work actually begins — both well before the solution exists.
+        // We listen for either: `checked` is dispatched by the widget's internals
+        // and is not part of the documented API, so `start` is the fallback if a
+        // future widget release drops it.
+        ["checked", "start"].forEach((name) =>
+            onWidget(name, (form, state) => {
+                state.userStarted = true;
+                // A fresh attempt: whatever failed before no longer applies.
+                state.failed = false;
+                showMessage(form, null);
+            }));
 
-                releaseWhenSolved();
-            });
+        onWidget("error", (form, state) => {
+            state.failed = true;
         });
 
-        const savedScroll = sessionStorage.getItem("restoreScroll");
-        if (savedScroll !== null) {
-            window.scrollTo(0, parseInt(savedScroll, 10));
-            sessionStorage.removeItem("restoreScroll");
-        }
-    });
+        // The puzzle expired, or the widget was reset by a script: the solution
+        // is gone and a click widget has unticked itself.
+        onWidget("reset", (form, state) => {
+            state.userStarted = false;
+            state.failed = false;
+
+            // An automatic widget starts over by itself while we keep waiting.
+            if (state.timer && isClickToSolve(form)) {
+                stopWaiting(form);
+                showMessage(form, "hint");
+            }
+        });
+
+        // Statamic's static caching can insert forms after the widget script has
+        // run; setup() only picks up the widgets it does not know yet.
+        document.addEventListener("statamic:nocache.replaced", () => window.privateCaptcha?.setup());
+
+        // Back on this page through the browser's back/forward cache: whatever
+        // was on its way has long arrived.
+        window.addEventListener("pageshow", (event) => {
+            if (!event.persisted) return;
+            for (const form of document.forms) {
+                if (widgetOf(form)) stateOf(form).sentAt = -DOUBLE_CLICK_MS;
+            }
+        });
+
+        document.addEventListener("DOMContentLoaded", restoreScroll);
+    })();
 </script>

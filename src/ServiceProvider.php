@@ -17,4 +17,10 @@ class ServiceProvider extends AddonServiceProvider
         \Statamic\Events\FormSubmitted::class => [Listeners\HandleCaptcha::class],
     ];
 
+    public function bootAddon()
+    {
+        $this->publishes([
+            __DIR__.'/../resources/views' => resource_path("views/vendor/{$this->viewNamespace}"),
+        ], 'private-captcha-views');
+    }
 }

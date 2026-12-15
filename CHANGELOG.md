@@ -2,6 +2,75 @@
 
 All notable changes to `digisoul/private-captcha` are documented here.
 
+## v2.1.0
+
+### Added
+
+- **`except` option for forms without a captcha.** Every Statamic form is
+  rejected without a valid solution, including forms that never had the captcha
+  tag. Handles listed under `except` in `config/private-captcha.php` are now
+  accepted without one. Nothing changes as long as the list is empty.
+- **Publish tag for the views:** `private-captcha-views`.
+
+### Changed
+
+- **Allow `private-captcha/private-captcha-php` 0.0.13.** The constraint was
+  `^0.0.11`, which Composer reads as exactly 0.0.11 for a 0.0.x version, so
+  sites never received newer client releases. Compared to 0.0.11, the newer
+  client no longer calls `curl_close()`, which is deprecated as of PHP 8.5, and
+  knows the `solution-timing` verification code. 0.0.11 remains allowed.
+- **A submission without a solution is no longer posted after the wait.** The
+  server always rejected it. The "Verification is unavailable right now"
+  message is shown next to the widget instead, and the visitor can try again.
+
+### Fixed
+
+Server-side (`src/Listeners/HandleCaptcha.php`):
+
+- A `private_captcha_solution` sent as an array, or an unset
+  `PRIVATECAPTCHA_KEY`, caused a 500. The submission was not accepted, but the
+  files uploaded with it stayed behind, because Statamic only removes those on
+  a validation error. Both are now a regular validation error.
+- An unset `PRIVATECAPTCHA_SITEKEY` silently dropped the binding between the
+  solution and the property. Submissions are now rejected and the missing
+  configuration is logged.
+- An unresponsive API blocked a submission for minutes: 5 attempts of 30 seconds
+  each. It is now 2 attempts of at most 5 seconds.
+- "Invalid Captcha." is shown in the language of the page the form is on, also
+  on multisites that use a subdirectory per language.
+- Statamic 6's "generate fake submission" in the control panel no longer fails
+  on the captcha.
+
+In the browser (`resources/views/captcha-script.html`):
+
+- Several `display="hidden"` widgets on one page now all work. Only the first
+  one was ever started, so every other form was rejected.
+- A hidden widget that failed is restarted by submitting again. Before, only a
+  page reload helped.
+- When the puzzle has expired, the hint to tick the box is shown right away.
+  Before, the form hung for 30 seconds and was then rejected.
+- A form's own submit handlers (Alpine, `fetch`) no longer run while the
+  submission is held, and the guard keeps working after the first submission. A
+  solution that was already sent is replaced by a new one.
+- Forms that are added to the page later, such as those in a `nocache` region,
+  are guarded as well.
+- The name and value of the clicked submit button survive the wait.
+- Double-clicking submit on a regular (non-AJAX) form no longer posts the same
+  solution twice.
+- A hidden widget is started as soon as its script has loaded, also when the
+  visitor submitted before that.
+- The scroll position is only restored on the page that was submitted, not on a
+  thank-you page, and blocked browser storage no longer stops the submission.
+
+**Template note:** the captcha view now sets
+`data-store-variable="privateCaptchaWidget"` on the widget element. Sites that
+have their own copy of the view in `resources/views/vendor/privateCaptcha/` need
+to add it, or only the first hidden widget on a page works and the other widgets
+cannot be reset for a second submission. Copies from before v2.0.1 also need the
+`[data-captcha-hint]` and `[data-captcha-error]` elements, or a blocked submit
+shows no message. A copy of `captcha-script.html` has to be replaced to get the
+fixes above.
+
 ## v2.0.1
 
 ### Fixed
@@ -34,7 +103,7 @@ All notable changes to `digisoul/private-captcha` are documented here.
 
   **Template note:** the message is a new `[data-captcha-error]` element in the
   captcha view. Sites that have published their own copy of
-  `resources/views/vendor/private-captcha/captcha.antlers.html` need to add it,
+  `resources/views/vendor/privateCaptcha/captcha.antlers.html` need to add it,
   or the submit is still blocked but silently.
 
 ## v2.0.0
